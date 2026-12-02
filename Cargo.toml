@@ -1,8 +1,8 @@
 [package]
 name = "vaultparser"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.97"
 
 description = "A fast, pure-Rust library and visual tool for extracting tabular transaction ledgers from PDF bank statements"
 license = "MIT"
@@ -25,7 +25,7 @@ exclude = [
 ]
 
 [dependencies]
-pdfsink-rs = "0.2.8"
+pdfsink-rs = "0.2.20"
 axum = { version = "0.7", features = ["multipart"], optional = true }
 tokio = { version = "1", features = ["full"], optional = true }
 serde = { version = "1.0", features = ["derive"] }

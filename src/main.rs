@@ -10,13 +10,41 @@ use std::fs;
 use tower_http::services::ServeDir;
 
 use vaultparser::{
-    BankPreset, ExtractionConfig, detect_layout_from_bytes,
+    BankPreset, ExtractionConfig, ExtractorError, detect_layout_from_bytes,
     exporter::{
         export_to_csv, export_to_json, export_to_qif, export_to_tsv, export_to_xlsx,
         reconcile_running_balance,
     },
     extract_from_bytes,
 };
+
+fn map_extractor_error(err: ExtractorError) -> (StatusCode, String) {
+    let status = match err {
+        ExtractorError::InvalidConfig(_)
+        | ExtractorError::PasswordError(_)
+        | ExtractorError::ScannedPdf(_)
+        | ExtractorError::JsonError(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, err.to_string())
+}
+
+fn sanitize_filename_stem(raw: Option<&str>) -> String {
+    let stem = raw
+        .and_then(|n| std::path::Path::new(n).file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("statement");
+    let cleaned: String = stem
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | ';' | '/' | '\\'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "statement".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 async fn get_presets() -> impl IntoResponse {
     let mut presets = Vec::new();
@@ -107,11 +135,10 @@ async fn detect_pdf(mut multipart: Multipart) -> Result<impl IntoResponse, (Stat
 
     let layout = tokio::task::spawn_blocking(move || {
         detect_layout_from_bytes(&file_bytes, password.as_deref(), y_top_trim, y_bottom_trim)
-            .map_err(|e| e.to_string())
+            .map_err(map_extractor_error)
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     let response = serde_json::json!({
         "preset": layout.preset_key,
@@ -399,99 +426,55 @@ async fn convert_pdf(mut multipart: Multipart) -> Result<impl IntoResponse, (Sta
 
     let format_type_clone = format_type.clone();
     let (extracted_table, export_payload) = tokio::task::spawn_blocking(move || {
-        let extracted_table = extract_from_bytes(&file_bytes, &config)
-            .map_err(|e| format!("Extraction failed: {}", e))?;
+        let extracted_table =
+            extract_from_bytes(&file_bytes, &config).map_err(map_extractor_error)?;
 
-        if format_type_clone == "xlsx" {
-            let xlsx_bytes = export_to_xlsx(&extracted_table)
-                .map_err(|e| format!("Excel export failed: {}", e))?;
-            Ok((extracted_table, Some(("xlsx", xlsx_bytes))))
-        } else if format_type_clone == "csv" {
-            let csv_data =
-                export_to_csv(&extracted_table).map_err(|e| format!("CSV export failed: {}", e))?;
-            Ok((extracted_table, Some(("csv", csv_data))))
-        } else if format_type_clone == "tsv" {
-            let tsv_data =
-                export_to_tsv(&extracted_table).map_err(|e| format!("TSV export failed: {}", e))?;
-            Ok((extracted_table, Some(("tsv", tsv_data))))
-        } else if format_type_clone == "qif" {
-            let qif_data =
-                export_to_qif(&extracted_table).map_err(|e| format!("QIF export failed: {}", e))?;
-            Ok((extracted_table, Some(("qif", qif_data))))
-        } else if format_type_clone == "json_export" {
-            let json_data = export_to_json(&extracted_table)
-                .map_err(|e| format!("JSON export failed: {}", e))?;
-            Ok((extracted_table, Some(("json", json_data))))
-        } else {
-            Ok((extracted_table, None))
-        }
+        let payload = match format_type_clone.as_str() {
+            "xlsx" => Some((
+                "xlsx",
+                export_to_xlsx(&extracted_table).map_err(map_extractor_error)?,
+            )),
+            "csv" => Some((
+                "csv",
+                export_to_csv(&extracted_table).map_err(map_extractor_error)?,
+            )),
+            "tsv" => Some((
+                "tsv",
+                export_to_tsv(&extracted_table).map_err(map_extractor_error)?,
+            )),
+            "qif" => Some((
+                "qif",
+                export_to_qif(&extracted_table).map_err(map_extractor_error)?,
+            )),
+            "json_export" => Some((
+                "json",
+                export_to_json(&extracted_table).map_err(map_extractor_error)?,
+            )),
+            _ => None,
+        };
+        Ok::<_, (StatusCode, String)>((extracted_table, payload))
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     if let Some((kind, bytes)) = export_payload {
-        let stem = upload_file_name
-            .as_deref()
-            .and_then(|n| std::path::Path::new(n).file_stem())
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("statement");
+        let stem = sanitize_filename_stem(upload_file_name.as_deref());
         let mut res_headers = HeaderMap::new();
-        match kind {
-            "xlsx" => {
-                res_headers.insert(
-                    header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static(
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    ),
-                );
-                let disp = format!("attachment; filename={}_converted.xlsx", stem);
-                if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
-                    res_headers.insert(header::CONTENT_DISPOSITION, v);
-                }
-            }
-            "csv" => {
-                res_headers.insert(
-                    header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("text/csv"),
-                );
-                let disp = format!("attachment; filename={}_converted.csv", stem);
-                if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
-                    res_headers.insert(header::CONTENT_DISPOSITION, v);
-                }
-            }
-            "tsv" => {
-                res_headers.insert(
-                    header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("text/tab-separated-values"),
-                );
-                let disp = format!("attachment; filename={}_converted.tsv", stem);
-                if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
-                    res_headers.insert(header::CONTENT_DISPOSITION, v);
-                }
-            }
-            "qif" => {
-                res_headers.insert(
-                    header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("application/x-qif"),
-                );
-                let disp = format!("attachment; filename={}_converted.qif", stem);
-                if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
-                    res_headers.insert(header::CONTENT_DISPOSITION, v);
-                }
-            }
-            "json" => {
-                res_headers.insert(
-                    header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("application/json"),
-                );
-                let disp = format!("attachment; filename={}_converted.json", stem);
-                if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
-                    res_headers.insert(header::CONTENT_DISPOSITION, v);
-                }
-            }
-            _ => {}
+        let content_type = match kind {
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "csv" => "text/csv",
+            "tsv" => "text/tab-separated-values",
+            "qif" => "application/x-qif",
+            "json" => "application/json",
+            _ => "application/octet-stream",
+        };
+        res_headers.insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static(content_type),
+        );
+        let disp = format!("attachment; filename=\"{}_converted.{}\"", stem, kind);
+        if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
+            res_headers.insert(header::CONTENT_DISPOSITION, v);
         }
         Ok((StatusCode::OK, res_headers, bytes).into_response())
     } else {
@@ -565,4 +548,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Server running on http://{}", addr);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_filename_stem() {
+        assert_eq!(
+            sanitize_filename_stem(Some("my statement.pdf")),
+            "my statement"
+        );
+        assert_eq!(sanitize_filename_stem(Some("bad\";name.pdf")), "badname");
+        assert_eq!(sanitize_filename_stem(Some("dir\\sub/file.pdf")), "file");
+        assert_eq!(sanitize_filename_stem(Some("  ")), "statement");
+        assert_eq!(sanitize_filename_stem(None), "statement");
+    }
+
+    #[test]
+    fn test_map_extractor_error_statuses() {
+        let (status, _) = map_extractor_error(ExtractorError::PasswordError("bad".into()));
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = map_extractor_error(ExtractorError::InvalidConfig("bad".into()));
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = map_extractor_error(ExtractorError::ScannedPdf("scan".into()));
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = map_extractor_error(ExtractorError::PdfOpenError("io".into()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

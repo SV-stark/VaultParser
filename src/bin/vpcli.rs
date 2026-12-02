@@ -446,14 +446,52 @@ fn run_batch_extraction(
 
     let target_format = format_opt.unwrap_or("csv");
 
-    for pdf in &pdf_files {
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(pdf_files.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<Result<ExtractedTable, String>>> =
+        (0..pdf_files.len()).map(|_| None).collect();
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(max_workers);
+        for _ in 0..max_workers {
+            handles.push(s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= pdf_files.len() {
+                        break;
+                    }
+                    let pdf = &pdf_files[idx];
+                    let res = process_single_pdf(
+                        pdf, preset_str, password, categorize, from_date, to_date,
+                    )
+                    .map_err(|e| e.to_string());
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(local) = h.join() {
+                for (idx, res) in local {
+                    results[idx] = Some(res);
+                }
+            }
+        }
+    });
+
+    for (pdf, res_opt) in pdf_files.iter().zip(results.into_iter()) {
         let file_stem = pdf
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("statement");
         println!("\n📂 Batch extracting '{}'...", pdf.display());
 
-        match process_single_pdf(pdf, preset_str, password, categorize, from_date, to_date) {
+        match res_opt.unwrap_or_else(|| Err("Worker thread panicked".to_string())) {
             Ok(table) => {
                 let (bytes, ext) = get_format_bytes(&table, target_format)?;
                 let out_file_name = format!("{}_converted.{}", file_stem, ext);

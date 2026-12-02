@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-02
+
+### Fixed
+- **Multi-Page Manual Edits & Row Deletions**: Fixed `saveLocalCellEdit` and `deleteRow` in the Web UI (`static/app.js`) to key overrides by `row.page` rather than `currentPage`, so editing or deleting rows from any page in the preview table applies accurately.
+- **Header-Only Bank Preset Detection**: Restricted `detect_preset_from_doc` to the top 35% of page 1 so bank names appearing in transaction narrations do not trigger false-positive preset matches.
+- **Whole-Token Footer Filtering**: Updated `is_footer_like` in `extract_from_file` to match whole tokens (`"page"`, `"continued"`, `"b/f"`, `"c/f"`) and multi-word phrases (`"carried forward"`, `"brought forward"`), preventing continuation narrations containing substrings like `"webpage"` from being dropped before multi-line merging.
+- **Extended Date Parsing**: Added `%d.%m.%Y`, `%d-%B-%Y`, and `%d %B %Y` support to `config::parse_date` for consistent date-range filtering.
+
+### Changed
+- **Parser Hot-Loop Optimizations**: Added running `y_sum` to `GroupedRow` for $O(1)$ Y-mean updates, backward early-break row clustering on Y-sorted words, and per-page `bounds` allocation in `extract_from_file`.
+- **Parallel Batch Extraction (`vpcli`)**: Parallelized `run_batch_extraction` across up to 8 worker threads using `std::thread::scope` while preserving deterministic output order.
+- **Debounced & Abortable Web UI Conversions**: Added `buildConversionFormData` and `debouncedTriggerConversion` (with `AbortController`) in `static/app.js` to avoid redundant `/api/convert` uploads during slider and guide drags.
+
+### Security
+- **Web API Error Mapping & Safe Downloads**: Mapped client/input errors (`InvalidConfig`, `PasswordError`, `ScannedPdf`, `JsonError`) to HTTP `422 Unprocessable Entity` in `src/main.rs`, and sanitized/quoted `Content-Disposition` filenames.
+- **XSS-Safe Table Headers & Blob Cleanup**: Replaced `innerHTML` interpolation of `colMappings` in `renderPreviewTable` with `document.createTextNode` / `textContent`, and revoked `URL.createObjectURL` handles after downloads.
+
 ## [0.5.2] - 2026-11-13
 
 ### Added

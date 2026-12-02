@@ -315,8 +315,9 @@ function bindEvents() {
   yToleranceInput.addEventListener('input', (e) => {
     yTolerance = parseInt(e.target.value);
     yToleranceVal.textContent = yTolerance + 'px';
+    debouncedTriggerConversion();
   });
-  yToleranceInput.addEventListener('change', triggerConversion);
+  yToleranceInput.addEventListener('change', () => debouncedTriggerConversion());
 
   mergeDescriptionsInput.addEventListener('change', (e) => {
     mergeDescriptions = e.target.checked;
@@ -421,26 +422,7 @@ function bindEvents() {
     btnCopyTsv.addEventListener('click', async () => {
       if (!file) return;
       try {
-        const relGuides = colGuides.map(g => g / viewportWidth);
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('col_guides', JSON.stringify(relGuides));
-        formData.append('col_mappings', JSON.stringify(colMappings));
-        formData.append('y_tolerance', yTolerance);
-        formData.append('merge_multi_line', mergeDescriptions);
-        formData.append('skip_header_rows', skipHeaderRows);
-        formData.append('skip_footer_rows', skipFooterRows);
-        formData.append('filter_only_date', filterDate);
-        formData.append('filter_only_amount', filterAmount);
-        formData.append('categorize', categorize);
-        if (fromDate) formData.append('from_date', fromDate);
-        if (toDate) formData.append('to_date', toDate);
-        formData.append('format', 'tsv');
-        formData.append('manual_edits', JSON.stringify(manualEdits));
-        formData.append('deleted_rows', JSON.stringify(deletedRows));
-        formData.append('y_top_trim', (topCropPct / 100).toFixed(4));
-        formData.append('y_bottom_trim', (bottomCropPct / 100).toFixed(4));
-        if (pdfPassword) formData.append('password', pdfPassword);
+        const formData = buildConversionFormData('tsv');
 
         const res = await fetch('/api/convert', { method: 'POST', body: formData });
         if (!res.ok) throw new Error(await res.text());
@@ -560,12 +542,14 @@ function saveCustomPresetJson() {
     categorize: categorize
   };
   const blob = new Blob([JSON.stringify(presetObj, null, 2)], { type: 'application/json' });
+  const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob);
+  link.href = blobUrl;
   link.setAttribute('download', 'vaultparser_preset.json');
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 }
 
 function handleLoadPresetFile(e) {
@@ -1072,7 +1056,7 @@ function handleOverlayMouseUp() {
     
     draggingType = null;
     drawInteractiveOverlay();
-    triggerConversion();
+    debouncedTriggerConversion();
   }
 }
 
@@ -1096,12 +1080,11 @@ function handleOverlayDoubleClick(e) {
 }
 
 // Call Rust converter endpoint and populate HTML table
-async function triggerConversion() {
-  if (!file) return;
-  
-  // Prepare guides as relative percentages
+let conversionDebounceTimer = null;
+let conversionAbortController = null;
+
+function buildConversionFormData(format) {
   const relGuides = colGuides.map(g => g / viewportWidth);
-  
   const formData = new FormData();
   formData.append('file', file);
   formData.append('col_guides', JSON.stringify(relGuides));
@@ -1119,20 +1102,40 @@ async function triggerConversion() {
   formData.append('deleted_rows', JSON.stringify(deletedRows));
   formData.append('y_top_trim', (topCropPct / 100).toFixed(4));
   formData.append('y_bottom_trim', (bottomCropPct / 100).toFixed(4));
-  formData.append('format', 'json');
+  formData.append('format', format);
   if (pdfPassword) formData.append('password', pdfPassword);
-  
+  return formData;
+}
+
+function debouncedTriggerConversion(delayMs = 180) {
+  if (conversionDebounceTimer) clearTimeout(conversionDebounceTimer);
+  conversionDebounceTimer = setTimeout(() => {
+    conversionDebounceTimer = null;
+    triggerConversion();
+  }, delayMs);
+}
+
+async function triggerConversion() {
+  if (!file) return;
+  if (conversionAbortController) {
+    conversionAbortController.abort();
+  }
+  conversionAbortController = new AbortController();
+  const formData = buildConversionFormData('json');
+
   try {
     const res = await fetch('/api/convert', {
       method: 'POST',
-      body: formData
+      body: formData,
+      signal: conversionAbortController.signal
     });
-    
+
     if (!res.ok) throw new Error(await res.text());
-    
+
     const data = await res.json();
     renderPreviewTable(data);
   } catch (err) {
+    if (err.name === 'AbortError') return;
     console.error(err);
     alert('Failed to parse statement values: ' + err.message);
   }
@@ -1157,7 +1160,11 @@ function renderPreviewTable(data) {
   for (let idx = 0; idx < numCols; idx++) {
     const th = document.createElement('th');
     const type = colMappings[idx] || 'skip';
-    th.innerHTML = `Col ${idx + 1}<span style="display: block; font-size: 0.65rem; color: ${type === 'skip' ? 'var(--text-muted)' : 'var(--secondary)'}; font-weight: normal; text-transform: capitalize; margin-top: 2px;">(${type})</span>`;
+    th.appendChild(document.createTextNode(`Col ${idx + 1}`));
+    const sub = document.createElement('span');
+    sub.style.cssText = `display: block; font-size: 0.65rem; color: ${type === 'skip' ? 'var(--text-muted)' : 'var(--secondary)'}; font-weight: normal; text-transform: capitalize; margin-top: 2px;`;
+    sub.textContent = `(${type})`;
+    th.appendChild(sub);
     tableHeadersRow.appendChild(th);
   }
   if (categorize) {
@@ -1234,7 +1241,7 @@ function renderPreviewTable(data) {
     btnTrash.className = 'btn-delete-row';
     btnTrash.textContent = '✕';
     btnTrash.title = 'Remove row';
-    btnTrash.addEventListener('click', () => deleteRow(row.id || row.y));
+    btnTrash.addEventListener('click', () => deleteRow(row.page, row.id || row.y));
     tdTrash.appendChild(btnTrash);
     tr.appendChild(tdTrash);
     
@@ -1257,7 +1264,7 @@ function renderPreviewTable(data) {
           const newVal = inp.value.trim();
           td.innerHTML = '';
           td.textContent = newVal;
-          saveLocalCellEdit(row.id || row.y, colIdx, newVal);
+          saveLocalCellEdit(row.page, row.id || row.y, colIdx, newVal);
         };
         
         inp.addEventListener('blur', saveEdit);
@@ -1282,8 +1289,8 @@ function renderPreviewTable(data) {
 }
 
 // Save cell edits locally and trigger conversions updates
-function saveLocalCellEdit(rowKey, colIdx, newVal) {
-  const pageStr = String(currentPage);
+function saveLocalCellEdit(rowPage, rowKey, colIdx, newVal) {
+  const pageStr = String(rowPage || currentPage);
   const key = typeof rowKey === 'number' ? rowKey.toFixed(2) : String(rowKey);
   
   if (!manualEdits[pageStr]) manualEdits[pageStr] = {};
@@ -1294,8 +1301,8 @@ function saveLocalCellEdit(rowKey, colIdx, newVal) {
 }
 
 // Remove row locally
-function deleteRow(rowKey) {
-  const pageStr = String(currentPage);
+function deleteRow(rowPage, rowKey) {
+  const pageStr = String(rowPage || currentPage);
   const key = typeof rowKey === 'number' ? rowKey.toFixed(2) : String(rowKey);
   
   if (!deletedRows[pageStr]) deletedRows[pageStr] = {};
@@ -1307,27 +1314,8 @@ function deleteRow(rowKey) {
 async function handleBulkExport(format) {
   if (!file) return;
   showLoading('Generating export file...');
-  
-  const relGuides = colGuides.map(g => g / viewportWidth);
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('col_guides', JSON.stringify(relGuides));
-  formData.append('col_mappings', JSON.stringify(colMappings));
-  formData.append('y_tolerance', yTolerance);
-  formData.append('merge_multi_line', mergeDescriptions);
-  formData.append('skip_header_rows', skipHeaderRows);
-  formData.append('skip_footer_rows', skipFooterRows);
-  formData.append('filter_only_date', filterDate);
-  formData.append('filter_only_amount', filterAmount);
-  formData.append('categorize', categorize);
-  if (fromDate) formData.append('from_date', fromDate);
-  if (toDate) formData.append('to_date', toDate);
-  formData.append('manual_edits', JSON.stringify(manualEdits));
-  formData.append('deleted_rows', JSON.stringify(deletedRows));
-  formData.append('y_top_trim', (topCropPct / 100).toFixed(4));
-  formData.append('y_bottom_trim', (bottomCropPct / 100).toFixed(4));
-  formData.append('format', format);
-  if (pdfPassword) formData.append('password', pdfPassword);
+
+  const formData = buildConversionFormData(format);
   
   try {
     const res = await fetch('/api/convert', {
@@ -1357,12 +1345,14 @@ async function handleBulkExport(format) {
     }
       
     const downloadBlob = new Blob([blob], { type: mime });
+    const blobUrl = URL.createObjectURL(downloadBlob);
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(downloadBlob);
+    link.href = blobUrl;
     link.setAttribute('download', `${cleanFileName}_converted.${ext}`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     
   } catch (err) {
     console.error(err);

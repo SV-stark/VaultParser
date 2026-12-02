@@ -229,6 +229,15 @@ pub fn parse_date(s: &str) -> Option<chrono::NaiveDate> {
     if let Ok(d) = chrono::NaiveDate::parse_from_str(clean, "%d %b %Y") {
         return Some(d);
     }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(clean, "%d.%m.%Y") {
+        return Some(d);
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(clean, "%d-%B-%Y") {
+        return Some(d);
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(clean, "%d %B %Y") {
+        return Some(d);
+    }
     None
 }
 

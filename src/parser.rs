@@ -13,6 +13,7 @@ struct GroupedRow {
     anchor_y: f64,
     min_y: f64,
     max_y: f64,
+    y_sum: f64,
     y: f64,
     items: Vec<WordItem>,
 }
@@ -486,9 +487,13 @@ fn detect_preset_from_doc(pdf: &PdfDocument) -> Option<crate::presets::BankPrese
     }
 
     let first_page = &pages[0];
+    let header_limit = first_page.height * 0.35;
     let words = first_page.extract_words();
+    // Scan only the top header region of page 1 so bank names appearing in
+    // transaction narrations (e.g. "NEFT SBI ...") do not cause false matches.
     let full_text = words
         .iter()
+        .filter(|w| w.top <= header_limit)
         .map(|w| w.text.as_str())
         .collect::<Vec<&str>>()
         .join(" ")
@@ -891,9 +896,14 @@ pub fn extract_from_file<P: AsRef<Path>>(
             // consecutive anchors sat closer together than `y_tolerance`
             // (e.g. anchors at 100 and 106 with y_tolerance 6 swallowed a
             // word at y=105.5 that belongs to the 106 row).
+            // Scan backward over recent rows since `items` are sorted by `y`.
             let mut best_idx: Option<usize> = None;
             let mut best_dist = f64::INFINITY;
-            for (idx, r) in grouped_rows.iter().enumerate() {
+            for idx in (0..grouped_rows.len()).rev() {
+                let r = &grouped_rows[idx];
+                if item.y - r.anchor_y > 2.0 * config.y_tolerance {
+                    break;
+                }
                 let dist = (r.anchor_y - item.y).abs();
                 let new_min = r.min_y.min(item.y);
                 let new_max = r.max_y.max(item.y);
@@ -911,17 +921,18 @@ pub fn extract_from_file<P: AsRef<Path>>(
             match best_idx {
                 Some(idx) => {
                     let row = &mut grouped_rows[idx];
-                    row.items.push(item.clone());
                     row.min_y = row.min_y.min(item.y);
                     row.max_y = row.max_y.max(item.y);
-                    let total_y: f64 = row.items.iter().map(|it| it.y).sum();
-                    row.y = total_y / row.items.len() as f64;
+                    row.y_sum += item.y;
+                    row.items.push(item);
+                    row.y = row.y_sum / row.items.len() as f64;
                     row.anchor_y = row.y;
                 }
                 None => grouped_rows.push(GroupedRow {
                     anchor_y: item.y,
                     min_y: item.y,
                     max_y: item.y,
+                    y_sum: item.y,
                     y: item.y,
                     items: vec![item],
                 }),
@@ -929,14 +940,17 @@ pub fn extract_from_file<P: AsRef<Path>>(
         }
 
         for r in &mut grouped_rows {
-            let total_y: f64 = r.items.iter().map(|it| it.y).sum();
-            r.y = total_y / r.items.len() as f64;
+            r.y = r.y_sum / r.items.len() as f64;
             r.items.sort_by(|a, b| a.x.total_cmp(&b.x));
         }
         grouped_rows.sort_by(|a, b| a.y.total_cmp(&b.y));
 
         let page_guides: Vec<f64> = config.col_guides.iter().map(|&g| g * width).collect();
         let num_cols = page_guides.len() + 1;
+        let mut bounds = Vec::with_capacity(page_guides.len() + 2);
+        bounds.push(0.0);
+        bounds.extend_from_slice(&page_guides);
+        bounds.push(width);
 
         let mut page_rows = Vec::with_capacity(grouped_rows.len());
         for (row_idx, r) in grouped_rows.into_iter().enumerate() {
@@ -946,11 +960,6 @@ pub fn extract_from_file<P: AsRef<Path>>(
                 // box the most. Falling back to centre-point assignment can
                 // push wide words (or words straddling a guide) into the wrong
                 // column purely because their midpoint crossed the divider.
-                let mut bounds = Vec::with_capacity(page_guides.len() + 2);
-                bounds.push(0.0);
-                bounds.extend_from_slice(&page_guides);
-                bounds.push(width);
-
                 let x0 = item.x;
                 let x1 = item.x + item.width;
                 let mut best_col = 0usize;
@@ -1106,12 +1115,13 @@ pub fn extract_from_file<P: AsRef<Path>>(
                 });
 
             // Auto-skip repeated footer/page-marker rows as well.
-            let is_footer_like = (joined.contains("page")
-                || joined.contains("continued")
+            // Use whole-token matching for short markers like "page" so
+            // narration words such as "webpage" or "homepage" are not dropped.
+            let is_footer_like = (joined
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '/')
+                .any(|tok| matches!(tok, "page" | "continued" | "b/f" | "c/f"))
                 || joined.contains("carried forward")
-                || joined.contains("brought forward")
-                || joined.contains("b/f")
-                || joined.contains("c/f"))
+                || joined.contains("brought forward"))
                 && !has_date
                 && !has_amount;
 
@@ -1740,5 +1750,21 @@ mod tests {
                 "HPGB table should contain extracted rows"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_date_additional_formats() {
+        assert_eq!(
+            crate::config::parse_date("30.04.2025"),
+            chrono::NaiveDate::from_ymd_opt(2025, 4, 30)
+        );
+        assert_eq!(
+            crate::config::parse_date("30-April-2025"),
+            chrono::NaiveDate::from_ymd_opt(2025, 4, 30)
+        );
+        assert_eq!(
+            crate::config::parse_date("30 April 2025"),
+            chrono::NaiveDate::from_ymd_opt(2025, 4, 30)
+        );
     }
 }
