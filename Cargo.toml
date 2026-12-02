@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 
 description = "A fast, pure-Rust library and visual tool for extracting tabular transaction ledgers from PDF bank statements"
-license = "AGPL-3.0-only"
+license = "MIT"
 readme = "README.md"
 repository = "https://github.com/SV-stark/VaultParser"
 keywords = ["pdf", "bank-statement", "parser", "extractor", "xlsx"]

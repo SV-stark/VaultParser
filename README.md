@@ -259,5 +259,5 @@ You can control the log verbosity using the `RUST_LOG` environment variable:
 ---
 
 ## 🛡️ License
-Distributed under the GNU Affero General Public License v3.0 (AGPL-3.0). Offline-only, secure, and private by design.
+Distributed under the MIT License. Offline-only, secure, and private by design.
 
